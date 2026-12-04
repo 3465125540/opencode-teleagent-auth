@@ -1,0 +1,272 @@
+# Changelog
+
+本仓库与 npm 包同名，都是 `opencode-teleagent-auth`（magpie / OpenCode 的 TeleAgent 供应商插件）；
+不依赖、也不包含 DeepSeek Harness 的插件。
+
+## 0.2.4 — 2026-12-04
+
+模型清单改成**运行时从上游拉取**，修「界面上只有旧模型、新模型一个都看不到」：
+
+- 症状：上游目录已经是 6 个模型（新增 `xing4.1-preview` / `qwen4-max` / `kimi-k3.1-pro-a`，
+  `chat-lite` / `chat-nano` 下架），插件里还是硬编码的旧 5 个。
+- 根因：`lib/models.mjs` 是一张写死的表。目录完全由服务端下发——桌面端
+  `TeleAgent.jsonc` 里仍是旧 5 个，`app.asar` 里搜不到新模型名，网页 bundle 只渲染接口结果。
+- 新增 `lib/catalog.mjs`：`GET /api/v1/model-options?language=zh-CN`，6 小时缓存
+  （内存 + `%LOCALAPPDATA%\magpie-teleagent-auth\model-catalog.json`），拉不到回落兜底表。
+- **这个接口的鉴权与 `chat/completions` 不同**（实测表见 `lib/catalog.mjs` 注释）：
+  内核两步 HMAC 签名头会被 `40101` 挡回；要的是网页端那套
+  `X-Token` + `X-OS-Type` + `X-Timestamp` + `X-Nonce`（后两个只是防重放，不参与签名）。
+- 实测各模型上限并写进 `MEASURED_LIMITS`：`chat-*` 系列 `max_tokens ≤ 131072`
+  （旧代码写的 65536 / 16384 都是错的），`xing4.1-preview` 256000。
+- 视觉能力以**实测**为准（`MEASURED_VISION`）：目录把 `chat-pro` / `chat-flash` 标成
+  `image:false`，实测两者都能正确读图；`qwen4-max` / `kimi-k3.1-pro-a` 也支持。
+- `config` / `provider.models` / loader 的模型校验与图片判断全部改读目录；
+  图片报错里点名的「换这个模型」也改成从目录里挑。
+- 新增 `TELEAGENT_OFFLINE=1` 开关：不联网、只用兜底表（测试与省流量场景）。
+- 新增 16 条离线单测；全量 **315 pass / 0 fail**。
+
+## 0.2.3 — 2026-12-04
+
+新增**网页登录**，修「桌面端 token 过期后完全登不进去」：
+
+- 症状：点登录只得到 `登录已于 2026-11-27 过期（凭据里没有 refresh token…）`——
+  插件当时只有「读取本机桌面端登录态」一条路，桌面端一过期就无路可走。
+- 新增第二个登录方式 **「用浏览器登录（自动抓取 Cookie）」**：从浏览器登录态里取
+  `operationToken`，用 portal 的 `userCenter` 校验（不花积分、不发模型请求），
+  再加密存到 `%LOCALAPPDATA%\magpie-teleagent-auth\web-session.json`。
+- 取 cookie 四级降级：显式 profile（`TELEAGENT_WEB_PROFILE`）→ 已开调试端口 →
+  已知 profile 的 cookie 库（浏览器在跑就跳过，不硬抢）→ 拉起独立 Edge/Chrome 让用户登录。
+- 网页账号的 key 是 `web:<userId>`；请求仍走同一套两步 HMAC，`installId` / `deviceId`
+  优先复用桌面端的，装不到就随会话持久化一份，`appVersion` 读不到时用 `3.1.0`。
+- **网页账号不要求桌面端已安装**：`loader` / `usage` / `checkin` / `points` 都按账号类型分流。
+- `lib/windows-crypto.mjs` 新增 `protectWindowsBuffer()`（DPAPI 加密，PowerShell stdin/stdout，
+  明文不进 argv）；非 Windows 退化为本地 key + AES-256-GCM。
+- 桌面端登录失败的错误里补一句「也可以改用『用浏览器登录』」，不再让人卡在过期提示上。
+- 新增 19 条离线单测（cookie 解析 / host hash 剥离 / 合成库读取 / 存储往返 / 注入式校验）。
+
+## 0.2.2 — 2026-12-04
+
+修「老会话一直 400、新会话正常」：
+
+- 上游按**对话**粘后端：老对话被粘在只认 text 的实例上，带图每轮 400
+  （2026-12-04 09:53–09:54 的 `usage.jsonl`：同一分钟老会话 400 ×10、新会话 200）。
+- 插件在第一次被拒时**去掉所有非文本内容块重试一次**，并把这段会话（`x-teleagent-session`）
+  记 30 分钟；之后直接走纯文本，不再每轮先失败一轮。新会话不受影响，图片照常发。
+- `lib/content.mjs` 新增 `textOnly` 模式（图片和 PDF/音频等附件都换成占位文字）；
+- 去图重试从**已发出去的那份 body** 重建，思考档位（medium→high 等）保持已削过的值；
+- 新增 5 条回归，含「同一会话第二次只发一次」「去图重试仍失败时不循环」
+  「去图重试保留 high」。
+
+## 0.2.1 — 2026-12-03
+
+修一类发图片必然失败的 400：
+
+```
+API Error: 400 TeleAgent: messages.content.type 参数非法，取值范围 ['text']
+(HTTP 400, 1210)
+```
+
+### 根因
+
+上游对 `messages[].content` 只认 `text` / `image_url`（另有 `video_url`），而图片还是
+**按模型**的：只有 `chat-pro` / `chat-flash` 声明支持，`chat-flagship` / `chat-lite` /
+`chat-nano` 只认 text。宿主不看模型能力就发（OpenCode 附件按钮、Claude Code 经 magpie
+网关），于是整轮 400，且错误信息既没说原因也没说该换哪个模型。
+
+**2026-11-30 那次线上事故不是模型能力问题。** `usage.jsonl` 对得上：`chat-pro` +
+`up_parts.images≈34KB`，18 秒内 8 次 400，同一会话前后的纯文本全 200；magpie 的
+`chatImage` 发的就是标准 `image_url`。2026-12-03 用同一账号/模型/桌面端版本做了 19 次
+直连复测：14 种合法图片形状（data URL、detail、多图、stream、stream+tools、95KB JPEG、
+system+26 个工具 ≈330KB、历史/assistant/tool 消息、原会话头）**全部 200**；另 5 次错误
+内容块对照**全部 400**，文案还各不相同（`must be text or image_url or video_url`、
+`video_url is only supported…`、`content must string or array`、HEIC 的 `Invalid Argument`）。只有中文
+「取值范围 ['text']」来自另一套校验器——即上游把那次请求接到了**只认 text 的实例/后端**，
+不是拼包、不是签名（签名错会是 `40104`）。复盘表在 `docs/PROTOCOL.md`。
+
+### 修法
+
+和思考档位（0.1.2）同一个位置：`auth.loader` 的 `fetch`，发出去之前。规则在
+`lib/content.mjs`：
+
+- 图片归一成上游认的 `{type:'image_url', image_url:{url}}`，兼容 Anthropic
+  `image.source.base64`、Responses `input_image`、AI SDK `file` 块等写法；
+- **媒体类型说了算**：显式声明非图片媒体类型的块（如 Anthropic 的
+  `{type:'document', source:{media_type:'application/pdf'}}`）按附件拦下/省略，
+  不会被猜成 `image/png` 混过去；
+- 当前这轮（最后一条 user）里有发不出去的图片 / 附件 → **本地 400**，不发上游、
+  不消耗积分，错误信息直接点名该换 `chat-pro` / `chat-flash`；
+- 历史消息里的图片 / 附件（例如在 `chat-pro` 里看过图后切到 `chat-flagship`）→
+  换成占位文字，避免整段对话被一张旧图卡死；
+- 上游仍然回带图片的 400（判定变了）时，保留原话并补一句可执行的下一步；
+- 新增插件选项 `images: "drop"`：图片（当前这轮和历史）整体换成占位文字再发，
+  用于上游把请求接到 text-only 实例的场合；默认 `pass`，不悄悄丢图；
+- 纯文本请求**一个字节都不改**（不做 parse→stringify 往返，缓存不受影响）。
+
+### 测试
+
+新增 `test/content.test.mjs`（35 条）：文本请求不改字节、四种图片写法归一、
+不支持视觉的模型本地 400（并断言一个请求都没发出）、历史降级、PDF / 无法识别的
+图片块、loader 接线与「拦截发生在读凭据之前」。
+
+## 0.2.0 — 2026-11-09
+
+- 新增 Windows 支持：用同一系统用户的 DPAPI 解锁 `Local State` 密钥，再解密 Electron
+  v10 AES-256-GCM token；保留旧 DPAPI 格式读取，明确拒绝未知加密版本。敏感值不进入命令行或日志。
+- 新增跨平台安装资源发现，支持 `TELEAGENT_APP_PATH`，从 ASAR 读取版本与网关配置；
+  修正 ASAR pickle 对齐偏移。数据路径改用系统主目录，不再依赖 `HOME` 环境变量。
+- 积分读取优先使用 Bun / Node 内置 SQLite，不要求 Windows 预装 sqlite3；读取数据库及 WAL 副本，
+  支持 Windows 加密 cookie 和 v24+ 域名哈希校验，并只读取 TeleAgent 域名的 cookie。
+
+- 修复首次安装时未登录桌面端，之后登录并刷新仍读取 `users/__none__/app-auth/token.json`：
+  提交时重新解析自动检测选项，并兼容旧版缓存的 `__none__`。明确选定的账号缺少凭据时仍报错，
+  不自动借用其他账号。
+- 修复 magpie 刷新积分时可能把模型账号标为「需要登录」：积分 cookie 与模型 JWT 是独立凭据，
+  `auth.usage` 无论成功或失败都返回 `signIn: kept`，不再改变模型登录状态。
+  已被旧版误标的账号，更新后需执行一次插件登录清除旧状态。
+- 统一积分与聊天的数据目录解析；积分查询也遵守 `TELEAGENT_DATA`，保留账号分区隔离。
+- 增加 macOS / Windows CI，Windows 上运行原生 DPAPI 解密、登录和加密 cookie 测试。
+  Linux 支持尚未实现。
+- 增加离线回归：缓存空选项后登录、旧占位符兼容、未登录提示、指定账号隔离、
+  登录后积分刷新及签名请求、积分错误/成功不改变模型登录状态、自定义目录 cookie 读取。
+
+## 0.1.2 — 2026-11-09
+
+修一个**必然失败**的线上问题：经 magpie 网关（Claude Code / Codex 等 agent）调用时，
+每一轮都被上游以 400 挡回：
+
+```
+API Error: 400 TeleAgent: 该模型始终思考，不支持关闭思考；请使用 low、high 或 max。
+```
+
+### 根因
+
+上游只认 `low` / `high` / `max` 三档，且**拒绝任何"关闭思考"的写法**。而宿主
+会按它自己对档位的通用理解往请求体里写 `reasoning_effort`：Claude Code 经 magpie
+网关发一轮对话时，magpie 把 anthropic 请求翻成 chat/completions 并写入
+`reasoning_effort: "medium"`（实测，magpie 的 `usage.jsonl` 里留有
+`"effort":"medium","status":400,"err_type":"1210"`）。`medium` 不在上游的三档里，
+于是整轮请求还没开始就被拒。
+
+插件的 loader `fetch` 当时是**纯透传**，把宿主的档位原样发给了上游。
+
+### 修复
+
+- 新增 `lib/effort.mjs`：在请求真正发出**之前**把档位削成上游认的
+  - `low` / `high` / `max`：原样保留（不改一个字节，避免破坏上游的提示词缓存）；
+  - `minimal` / `medium` / `xhigh`：落到**最近**的合法档位（`medium`→`high`、
+    `minimal`→`low`、`xhigh`→`high`），不擅自把用户要的强度降到底；
+  - 关闭类写法（`off` / `none` / `disabled` / 空值）：**删掉整个字段**——
+    上游没有"关闭"这个概念，删掉即"按模型默认思考"，是唯一合法的表达；
+  - 其它形状的开关（`enable_thinking`、`thinking`）：同样删掉，带上只会 400；
+  - 只碰思考相关的键，`messages` / `tools` / `temperature` 等一律不动；
+  - 正文没有思考字段时**原样返回同一个字符串**，不做 parse→stringify 往返。
+- `index.mjs` 的 loader `fetch` 接入这一层；`verbose` 打开时会打一行
+  `思考档位：medium → high`，便于日后核对。
+- `lib/models.mjs` 补一段说明：**插件没有声明档位的字段可用**——查 magpie 二进制
+  确认 `provider.info()` 合并模型时 `capabilities` 只读 `reasoning`（布尔），
+  档位来自 magpie 自己的 provider 配置（`Provider.ModelEfforts`），所以
+  "声明能力让宿主别发错档位"这条路走不通，只能在发请求前削。
+
+### 测试
+
+`test/effort.test.mjs`（17 项）。其中 3 项是**真实链路**回归：临时 HOME + 伪造的
+`security` 口令，走真实的 loader / 凭据 / 签名代码，只在最外层 fetch 打桩，
+断言"发出去的 `medium` 已经是 `high`"、"`off` 已被删掉"。这三项在移除修复后
+**确实会红**（已验证），不是永远绿的假测试。
+
+### 代码审查跟进
+
+magpie-community/plugins 的维护者在合并 registry 条目时提了三条，都已修：
+
+- **域名白名单**（安全）：`createSignedFetch` 现在拒绝把签名发给
+  `agent.teleai.com.cn` 以外的 origin。之前 `api` 配置被指向别处时，JWT 签名与
+  设备指纹会一起送过去。比较 origin（协议 + 域名 + 端口），所以
+  `agent.teleai.com.cn.evil.test` 与 `http://` 降级都被挡掉；错误信息只带域名，
+  不带 path / query。
+- **`x-magpie-sign-in` 语义**（真 bug）：`explainFailure` 的注释说 40109 用 `kept`，
+  代码却发 `expired`。核对 magpie 源码后确认 `expired` 会把账号标成「登录失效、
+  请重新登录」，而 40109 封的是模型调用通道（`magpie quota` 仍能读积分），
+  重登解决不了封禁。现在 40105 与 40109 **都发 `kept`**；真正的凭据过期仍走
+  `auth.loader` 抛的 `error.signIn = 'expired'`，不在这条路径上。
+- **registry summary**：`package.json` 的 `magpie.summary` 补上 "Unofficial" 与
+  "macOS only"，与 orcaterm / deepaicode 等条目的写法一致。
+
+## 0.1.1 — 2026-11-09
+
+只改文档与元数据，插件行为与 0.1.0 **完全一致**（代码零改动）。
+
+### 变更
+
+- **仓库改名为 `opencode-teleagent-auth`**，与 npm 包名统一（旧地址
+  `anbulang/magpie-teleagent` 由 GitHub 自动跳转）。`package.json` 的
+  `repository` / `homepage` / `bugs` 指向新地址。
+  插件短名推导仍是 `teleagent`（`opencode-` 前缀 + `-auth` 后缀被剥掉），
+  工具全名仍是 `teleagent_points`、MCP 短名仍是 `teleagent`，**升级不影响任何已有配置**。
+- README 重写：参考 `dsh-connect-teleagent` 的排版（徽章 / 特性 / 模型 / 安装 / 使用 /
+  原理 / 费用与风险 / 故障排查 / 隐私 / 开发 / 限制），从 950 行压到 460 行；
+  顺手修掉拆分仓库时残留的错误路径（`magpie/lib/`、`cd magpie`、`magpie/scripts/`）。
+- 新增 `assets/icon.svg`（registry 卡片图标，随包发布）。
+- npm 关键词调整：去掉半改的旧名 `opencode-teleagent`。
+
+## 0.1.0 — 2026-11-08
+
+首个版本。把 TeleAgent 桌面端的接入能力做成 magpie / OpenCode v1 供应商插件。
+协议推导、签名算法、凭据链路、portal 接口与封号复盘笔记都在 `docs/PROTOCOL.md`。
+
+### 新增
+
+- **供应商 `teleagent`**：`config` 钩子里用 `??=` 声明，5 个模型
+  （`chat-pro` / `chat-flagship` / `chat-flash` / `chat-lite` / `chat-nano`），
+  带上下文、输出上限、`reasoning`、`tool_call`、`modalities`、积分倍率 `rate`。
+- **登录**：`auth.methods` 一个 `keyless` 的 api 方式 + 账号选择 `prompts`
+  （getter，每次 login 重新枚举本机账号），`authorize` 只存 scope 不存 token。
+- **请求**：`auth.loader` 返回按账号签名的 `fetch`，每个请求现读凭据、
+  现签 `ts` / `nonce`，两步 HMAC（与 kernel 的 Go 实现一致）。
+- **用量**：`auth.usage` 只读 portal，报积分余额（窗口式 `balance` + `runsOutAt`）与套餐名。
+- **签到**：`auth.checkin` 先读状态再领，已领返回 `done`，不重复领取。
+- **工具**：只读 `teleagent_points`（不花积分、不触发领取、不发模型请求）。
+- **会话头**：`chat.headers` 补 `x-teleagent-session`。
+- **防护**：并发 2 / 每分钟 20 次 / 连续 3 次 401·403 熔断 10 分钟，按账号隔离。
+- **网关 apiKey 运行时解析**：配置 → `TELEAGENT_API_KEY` → `TeleAgent.jsonc` →
+  `app.asar`（只读本地字节，不联网、不打包常量）。
+- **本地模型白名单**：目录外的 model id 在插件内直接 404，不打到上游
+  （实测上游对未知 id 会静默回落到别的模型）。
+
+### 分发
+
+- npm：`magpie plugin add opencode-teleagent-auth`（2026-11-08 发布 0.1.0）
+- git：`magpie plugin add github:anbulang/opencode-teleagent-auth`
+  （当时仓库名为 `magpie-teleagent`，旧地址仍可装，GitHub 会自动跳转）
+- 仓库：https://github.com/anbulang/opencode-teleagent-auth
+
+### 测试
+
+146 项，5 个文件，全部离线：
+
+| 文件 | 覆盖 |
+|---|---|
+| `test/sign.test.mjs` | 签名（独立实现对照、ts/nonce/body/pathname 敏感性）、头组装、模型目录、guard |
+| `test/plugin.test.mjs` | hooks 形状、`config` 不覆盖用户配置、`rate` 补回、`chat.headers`、工具、登录方式、目录外模型拦截、loader 失败分支、401 翻译 |
+| `test/credential.test.mjs` | safeStorage v10 加解密对称、JWT 解析、诊断全分支、账号枚举、钥匙串错误分类 |
+| `test/apikey.test.mjs` | asar 解析（自造 asar）、只认 `new-api` 段、坏文件不抛、四级优先级 |
+| `test/portal.test.mjs` | cookie 库读取、`no such table` 是空状态、指定 scope 不回落主库、积分/签到幂等、隐私（日志不含 token） |
+
+```bash
+bun test test/          # magpie 自带 bun
+bash scripts/sandbox.sh # 隔离 HOME 手测（--real-home 才发真实请求）
+```
+
+### 与 DeepSeek Harness 版的关系
+
+同样是接入 TeleAgent，但宿主、接口、安装方式完全不同，是两个独立仓库：
+
+| 项 | DSH 版（另一仓库） | 本仓库 |
+|---|---|---|
+| 宿主 | DeepSeek Harness | magpie / OpenCode |
+| 接入方式 | pi-ai provider + 本地 shim | OpenCode v1 插件 hooks |
+| 登录交互 | 设置卡片 | `auth.methods` 按钮 + 下拉框 |
+| 积分 | 卡片 + 胶囊 | `auth.usage` / `magpie quota` |
+| 工具 | DSH 工具桥 | magpie 的 MCP 工具服务器 |
+| 协议笔记 | 在它自己的 docs 里 | `docs/PROTOCOL.md` |
+
+装一个即可，两者不需要同时存在。
